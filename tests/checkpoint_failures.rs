@@ -1011,7 +1011,10 @@ async fn fault_setters_replace_the_whole_fault() {
 /// runs again in the next invocation with the initial state, because the
 /// service clears the recorded state when it applies the check's `START`.
 /// `LocalRunner` does the same. The re-run check keeps its attempt number.
-#[tokio::test]
+///
+/// Each check yields for [`SLOW_BODY`], so its `START` goes in a request of
+/// its own and its outcome in the next one.
+#[tokio::test(start_paused = true)]
 async fn wait_for_condition_check_interrupted_after_start_restarts_from_initial_state() {
     use durable::builders::wait_for_condition::WaitDecision;
     use std::sync::Mutex;
@@ -1034,6 +1037,7 @@ async fn wait_for_condition_check_interrupted_after_start_restarts_from_initial_
                                     seen.lock()
                                         .expect("test mutex")
                                         .push((state, step.attempt()));
+                                    tokio::time::sleep(SLOW_BODY).await;
                                     Ok(state + 1)
                                 }
                             },

@@ -232,8 +232,9 @@ where
     ///   `START` checkpoint, and the outcome is queued behind `START`, so
     ///   the two can share a request (see
     ///   [`StepSemantics::AtLeastOnce`](crate::StepSemantics::AtLeastOnce)).
-    ///   The step waits for both to be acknowledged; if `START` fails, the
-    ///   outcome is not recorded and the invocation fails.
+    ///   The step awaits only the outcome, which is acknowledged only after
+    ///   `START` is; if `START` fails, the outcome is not recorded and the
+    ///   invocation fails.
     /// - [`StepSemantics::AtMostOnce`](crate::StepSemantics::AtMostOnce): treat the interruption as a
     ///   failure and consult the retry strategy without re-executing. The
     ///   body starts only after `START` is acknowledged.

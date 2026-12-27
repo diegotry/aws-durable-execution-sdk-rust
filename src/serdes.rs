@@ -232,8 +232,9 @@ pub trait Serdes<T>: Send + Sync + 'static {
     /// contract). An error is permanent unless it is marked with
     /// [`RetryableSerdesError`]; see [Failures](self#failures).
     ///
-    /// For a default step, a child context and a map or parallel item, the
-    /// SDK can call `serialize` while the operation's `START` checkpoint is
+    /// For a default step, a `wait_for_condition` check, a child context
+    /// and a map or parallel item, the SDK can call `serialize` while the
+    /// operation's `START` checkpoint is
     /// still in flight. So a serializer with side effects, such as one that
     /// uploads a large result, can run for an operation whose `START` the
     /// service then rejects. At-least-once semantics allow this.

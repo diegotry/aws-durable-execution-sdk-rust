@@ -694,14 +694,9 @@ mod tests {
         assert_eq!(start.probe, "true", "response a came before the hook");
     }
 
-    /// One submitted update the recorder saw: its name, wire ID, action
-    /// and the first-poll flag of its write.
-    type Submission = (
-        String,
-        String,
-        OperationAction,
-        Arc<std::sync::atomic::AtomicBool>,
-    );
+    /// One submitted update the recorder saw: its name, wire ID and
+    /// action.
+    type Submission = (String, String, OperationAction);
 
     /// The `(id, action)` of every update of every request received, one
     /// entry per request.
@@ -812,7 +807,7 @@ mod tests {
             }
         }
 
-        /// The outcome action the settler is about to write.
+        /// The outcome action the operation writes.
         fn action(self) -> OperationAction {
             match self {
                 Self::ChildFailure
@@ -944,7 +939,7 @@ mod tests {
 
     /// Runs test 26 for `case` (see [`Settler`]).
     #[expect(clippy::too_many_lines)] // reason: the test's setup and its ordered checks read as one scenario
-    async fn outcome_waits_for_failed_start(case: Settler) {
+    async fn outcome_behind_failed_start(case: Settler) {
         let target = case.target();
         let requests: RecordedRequests = Arc::default();
         let ctx = context(
@@ -966,21 +961,15 @@ mod tests {
         }));
         let submissions: Arc<Mutex<Vec<Submission>>> = Arc::default();
         let recorded = Arc::clone(&submissions);
-        ctx.set_submission_recorder(Arc::new(move |updates, flag| {
+        ctx.set_submission_recorder(Arc::new(move |updates, _first_poll| {
             let mut recorded = recorded.lock().unwrap();
             for u in updates {
                 recorded.push((
                     u.name().unwrap_or("-").to_owned(),
                     u.id().to_owned(),
                     u.action().clone(),
-                    Arc::clone(flag),
                 ));
             }
-        }));
-        let entries: Arc<Mutex<Vec<(String, OperationAction)>>> = Arc::default();
-        let entered = Arc::clone(&entries);
-        ctx.set_settler_entry_recorder(Arc::new(move |wire_id, action| {
-            entered.lock().unwrap().push((wire_id.to_owned(), action));
         }));
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let operation = case.future(&ctx, Arc::clone(&log));
@@ -988,15 +977,13 @@ mod tests {
         let start_of = |submissions: &[Submission]| {
             submissions
                 .iter()
-                .find(|(name, _, action, _)| name == target && action == &OperationAction::Start)
-                .map(|(_, id, _, flag)| (id.clone(), Arc::clone(flag)))
+                .find(|(name, _, action)| name == target && action == &OperationAction::Start)
+                .map(|(_, id, _)| id.clone())
         };
         let outcomes_of = |submissions: &[Submission], id: &str| {
             submissions
                 .iter()
-                .filter(|(_, sid, action, _)| {
-                    sid == id && matches!(action, OperationAction::Succeed | OperationAction::Fail)
-                })
+                .filter(|(_, sid, action)| sid == id && action == &case.action())
                 .count()
         };
         let observe = async {
@@ -1004,33 +991,20 @@ mod tests {
                 start_of(&submissions.lock().unwrap()).is_some()
             })
             .await;
-            let (id, flag) = start_of(&submissions.lock().unwrap()).expect("checked above");
-            let action = case.action();
-            wait_until("the settler-entry marker", || {
-                entries
-                    .lock()
-                    .unwrap()
-                    .contains(&(id.clone(), action.clone()))
-            })
-            .await;
+            let id = start_of(&submissions.lock().unwrap()).expect("checked above");
             if case.has_body() {
                 wait_until("the body's result", || {
                     log.lock().unwrap().iter().any(|e| e == "result ready")
                 })
                 .await;
             }
-            assert!(
-                flag.load(std::sync::atomic::Ordering::SeqCst),
-                "{case:?}: the outcome path polls the retained START"
-            );
             // The outcome is queued behind the held START instead of
             // waiting for its response, so a fast operation sends both in
             // one request.
-            assert_eq!(
-                outcomes_of(&submissions.lock().unwrap(), &id),
-                1,
-                "{case:?}: the outcome is queued while START is held"
-            );
+            wait_until("the outcome is queued while START is held", || {
+                outcomes_of(&submissions.lock().unwrap(), &id) == 1
+            })
+            .await;
             gate.notify_one();
             wait_until("the invocation's fatal error", || {
                 ctx.coordinator().fatal_error().is_some()
@@ -1085,42 +1059,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_success_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::ChildSuccess).await;
+    async fn child_success_behind_failed_start() {
+        outcome_behind_failed_start(Settler::ChildSuccess).await;
     }
 
     #[tokio::test]
-    async fn child_failure_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::ChildFailure).await;
+    async fn child_failure_behind_failed_start() {
+        outcome_behind_failed_start(Settler::ChildFailure).await;
     }
 
     #[tokio::test]
-    async fn batch_parent_success_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::BatchParentEmpty).await;
+    async fn batch_parent_success_behind_failed_start() {
+        outcome_behind_failed_start(Settler::BatchParentEmpty).await;
     }
 
     #[tokio::test]
-    async fn batch_parent_nonempty_success_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::BatchParentAfterItems).await;
+    async fn batch_parent_nonempty_success_behind_failed_start() {
+        outcome_behind_failed_start(Settler::BatchParentAfterItems).await;
     }
 
     #[tokio::test]
-    async fn batch_item_success_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::BatchItemSuccess).await;
+    async fn batch_item_success_behind_failed_start() {
+        outcome_behind_failed_start(Settler::BatchItemSuccess).await;
     }
 
     #[tokio::test]
-    async fn batch_item_failure_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::BatchItemFailure).await;
+    async fn batch_item_failure_behind_failed_start() {
+        outcome_behind_failed_start(Settler::BatchItemFailure).await;
     }
 
     #[tokio::test]
-    async fn child_serialize_failure_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::ChildSerializeFailure).await;
+    async fn child_serialize_failure_behind_failed_start() {
+        outcome_behind_failed_start(Settler::ChildSerializeFailure).await;
     }
 
     #[tokio::test]
-    async fn batch_item_serialize_failure_waits_for_failed_start() {
-        outcome_waits_for_failed_start(Settler::BatchItemSerializeFailure).await;
+    async fn batch_item_serialize_failure_behind_failed_start() {
+        outcome_behind_failed_start(Settler::BatchItemSerializeFailure).await;
     }
 }

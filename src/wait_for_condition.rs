@@ -222,8 +222,7 @@ where
                             |error: &BoxError| crate::error::wire_error_for(&**error, "Error"),
                         ))
                         .await;
-                    core.await_start(start).await?;
-                    match core.settle(attempt, ran).await? {
+                    match core.settle(attempt, start, ran).await? {
                         WfcSettled::Done(value) => return Ok(value),
                         WfcSettled::Retry => {}
                     }
@@ -275,8 +274,9 @@ enum WfcPrelude<S> {
         attempt: u32,
         /// The carried state the check receives.
         state: S,
-        /// The in-flight `START` write, awaited after the check returns and
-        /// before the outcome is written. `None` when START is already
+        /// The in-flight `START` write. The outcome is queued behind it
+        /// without waiting for it (see [`WfcCore::settle`]); only a marked
+        /// state serdes error awaits it. `None` when START is already
         /// recorded. A check that panics drops it, and the write continues.
         start: Option<SubmittedWrite>,
         /// The check's info, as `on_attempt_start` saw it.
@@ -425,6 +425,7 @@ where
                     &self.serdes,
                     payload,
                     serdes_ctx.clone(),
+                    &mut None,
                 )
                 .await?
             } else {
@@ -440,6 +441,7 @@ where
                     &self.serdes,
                     self.initial_state.clone(),
                     serdes_ctx.clone(),
+                    &mut None,
                 )
                 .await?;
                 deserialize_state_str(
@@ -448,6 +450,7 @@ where
                     &self.serdes,
                     serialized,
                     serdes_ctx.clone(),
+                    &mut None,
                 )
                 .await?
             };
@@ -460,9 +463,8 @@ where
         // Checkpoint START if not already started. START is reserved while
         // `on_operation_start` runs, and released when its dispatch returns,
         // so the hook returns before the request is sent, as in JS (see
-        // `crate::start`). The check runs while START is in flight; the
-        // write is awaited after the check returns and before the outcome
-        // write (see `WfcPrelude::Run`).
+        // `crate::start`). The check runs while START is in flight, and
+        // the outcome is queued behind it (see `WfcPrelude::Run`).
         let (start, info) = if already_started {
             let info = match self.ctx.plugins() {
                 Some(plugins) => {
@@ -507,27 +509,23 @@ where
         })
     }
 
-    /// Awaits the `START` write a check cycle submitted before its check
-    /// ran, once the check has returned.
-    ///
-    /// Audit (#43): a failed write fails the invocation, and no outcome is
-    /// written. No terminal `FAIL` is needed: the check may run again in
-    /// the next invocation, which re-attempts the same write.
-    async fn await_start(&self, start: Option<SubmittedWrite>) -> Result<(), OperationError> {
-        if let Some(start) = start
-            && let Err(err) = start.await
-        {
-            return self.ctx.checkpoint_failure_unrecoverable(err).await;
-        }
-        Ok(())
-    }
-
     /// Settles one check cycle: serializes the new state, consults the wait
     /// strategy, and runs the Succeed/Retry/Fail checkpoint protocol.
+    ///
+    /// `start` is the cycle's `START` write when it is still in flight. The
+    /// outcome is queued behind it without waiting for it, as in the
+    /// JavaScript SDK, so a check that never yields sends both in one
+    /// request. The outcome write succeeds only after the service accepts
+    /// `START`: the SDK sends checkpoints in order and sends nothing after
+    /// a failed one, so a failed `START` fails the invocation and no
+    /// outcome is recorded. A marked state serdes error awaits `START`
+    /// before it ends the invocation, so a failed `START` decides the
+    /// invocation's outcome, not the retryable serdes fault.
     #[expect(clippy::too_many_lines)] // reason: the settle protocol (serialize, strategy, checkpoint) is a single logical unit; splitting would obscure it
     async fn settle(
         &self,
         attempt: u32,
+        mut start: Option<SubmittedWrite>,
         ran: crate::plugin::Ran<S>,
     ) -> Result<WfcSettled<S>, OperationError> {
         let wire_id = self.op_id.wire();
@@ -550,6 +548,7 @@ where
                         &self.serdes,
                         new_state,
                         serdes_ctx.clone(),
+                        &mut start,
                     )
                     .await?;
                     // Round-trip through serdes for consistency.
@@ -559,6 +558,7 @@ where
                         &self.serdes,
                         serialized.clone(),
                         serdes_ctx,
+                        &mut start,
                     )
                     .await?;
                     Ok::<_, OperationError>((serialized, deserialized))
@@ -754,7 +754,7 @@ async fn replay_terminal_success<S, SD: Serdes<S>>(
     serdes_ctx: SerdesContext,
 ) -> Result<S, OperationError> {
     let payload = result.unwrap_or_else(|| "null".to_owned());
-    deserialize_state_str(ctx, name, serdes, payload, serdes_ctx).await
+    deserialize_state_str(ctx, name, serdes, payload, serdes_ctx, &mut None).await
 }
 
 /// Replays a terminal failure from the checkpoint log.
@@ -844,19 +844,24 @@ fn wfc_failure_error(
 /// the serdes decides where its work runs).
 ///
 /// A marked error ends the invocation
-/// ([`DurableContext::route_serdes_error`]); any other error becomes
-/// `SerializationFailed`.
+/// ([`DurableContext::route_serdes_error`]), after `start`, the cycle's
+/// `START` write when it is still in flight, is answered; any other error
+/// becomes `SerializationFailed`.
 async fn serialize_state<S, SD: Serdes<S>>(
     ctx: &DurableContext,
     name: Option<&str>,
     serdes: &SD,
     value: S,
     serdes_ctx: SerdesContext,
+    start: &mut Option<SubmittedWrite>,
 ) -> Result<String, OperationError> {
     let operation_id = serdes_ctx.operation_id().to_owned();
     match ctx.hold_activity(serdes.serialize(value, serdes_ctx)).await {
         Ok(serialized) => Ok(serialized),
         Err(err) => {
+            if crate::serdes::is_retryable_serdes_error(&*err) {
+                crate::step::await_start_write(ctx, start).await?;
+            }
             let e = ctx
                 .route_serdes_error("serialize", &operation_id, name, err)
                 .await;
@@ -872,14 +877,16 @@ async fn serialize_state<S, SD: Serdes<S>>(
 /// LOUD error on failure, never silently resets (Python #574 fix).
 ///
 /// A marked error ends the invocation
-/// ([`DurableContext::route_serdes_error`]); any other error becomes
-/// `SerializationFailed`.
+/// ([`DurableContext::route_serdes_error`]), after `start`, the cycle's
+/// `START` write when it is still in flight, is answered; any other error
+/// becomes `SerializationFailed`.
 async fn deserialize_state_str<S, SD: Serdes<S>>(
     ctx: &DurableContext,
     name: Option<&str>,
     serdes: &SD,
     payload: String,
     serdes_ctx: SerdesContext,
+    start: &mut Option<SubmittedWrite>,
 ) -> Result<S, OperationError> {
     let operation_id = serdes_ctx.operation_id().to_owned();
     match ctx
@@ -888,6 +895,9 @@ async fn deserialize_state_str<S, SD: Serdes<S>>(
     {
         Ok(value) => Ok(value),
         Err(err) => {
+            if crate::serdes::is_retryable_serdes_error(&*err) {
+                crate::step::await_start_write(ctx, start).await?;
+            }
             let e = ctx
                 .route_serdes_error("deserialize", &operation_id, name, err)
                 .await;
@@ -2705,8 +2715,70 @@ mod start_write_tests {
         assert_eq!(start.received, Duration::ZERO);
         assert_eq!(
             succeed.received,
-            Duration::from_millis(500),
-            "SUCCEED waits for START"
+            Duration::ZERO,
+            "SUCCEED is queued behind START without waiting for its response"
         );
+        assert_eq!(
+            client.requests().len(),
+            1,
+            "a check that never yields sends START and SUCCEED in one request"
+        );
+    }
+    /// A serdes whose `serialize` fails with a `RetryableSerdesError` for
+    /// every state but the initial `0`, so only a check's new state fails.
+    struct MarkedSerializeFailure;
+
+    impl crate::serdes::Serdes<u32> for MarkedSerializeFailure {
+        fn serialize(
+            &self,
+            value: u32,
+            _ctx: crate::serdes::SerdesContext,
+        ) -> impl Future<Output = Result<String, crate::BoxError>> + Send {
+            std::future::ready(if value == 0 {
+                Ok("0".to_owned())
+            } else {
+                Err(crate::serdes::RetryableSerdesError::new("transient").into())
+            })
+        }
+
+        fn deserialize(
+            &self,
+            _data: String,
+            _ctx: crate::serdes::SerdesContext,
+        ) -> impl Future<Output = Result<u32, crate::BoxError>> + Send {
+            std::future::ready(Ok(0))
+        }
+    }
+
+    /// A check whose new state fails to serialize with a marked error
+    /// while its `START` is in flight waits for `START` before the serdes
+    /// fault ends the invocation. So a rejected `START` fails the
+    /// execution, and the retryable fault cannot mask it.
+    #[tokio::test(start_paused = true)]
+    async fn marked_state_serialize_failure_waits_for_start() {
+        let client = Arc::new(LatencyClient::new(Duration::from_millis(500)).failing_start());
+        let ctx = latency_ctx(&client, Duration::ZERO);
+        let outcome = drive_handler(ctx, None, move |ctx| async move {
+            let state = ctx
+                .wait_for_condition(|_, state: u32| async move { Ok(state + 1) }, 0)
+                .wait_strategy_fn(|_state, _attempt| {
+                    crate::builders::wait_for_condition::WaitDecision::complete()
+                })
+                .name("c")
+                .serdes(MarkedSerializeFailure)
+                .await
+                .map_err(wire_err)?;
+            Ok(state.to_string())
+        })
+        .await
+        .expect("no panic");
+        let InvocationOutcome::Failed { error } = &outcome else {
+            unreachable!("expected a failed execution, got {outcome:?}");
+        };
+        assert_eq!(
+            error.error_type(),
+            Some(crate::error::CHECKPOINT_EXECUTION_FAILED_ERROR_TYPE)
+        );
+        assert!(!client.received_outcome(), "no outcome update was sent");
     }
 }

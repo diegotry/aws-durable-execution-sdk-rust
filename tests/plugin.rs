@@ -1696,12 +1696,37 @@ async fn wfc_exhaustion() {
     }
 }
 
-#[tokio::test]
+/// As [`counting_condition`], with a check that outlasts its START round
+/// trip, so the START is recorded on its own before the outcome (see
+/// [`slow_step_a`]).
+async fn slow_counting_condition(_e: (), ctx: DurableContext) -> Result<u32, BoxError> {
+    Ok(ctx
+        .wait_for_condition(
+            |_ctx, state: u32| async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(state + 1)
+            },
+            0_u32,
+        )
+        .wait_strategy_fn(|state: u32, _attempt| {
+            if state >= 2 {
+                durable::builders::wait_for_condition::WaitDecision::complete()
+            } else {
+                durable::builders::wait_for_condition::WaitDecision::continue_with(
+                    Duration::from_secs(1),
+                )
+            }
+        })
+        .name("cond")
+        .await?)
+}
+
+#[tokio::test(start_paused = true)]
 async fn wfc_reentry_after_interruption() {
     let ops = Ops::default();
     let result = ops_runner(&ops)
         .fail_checkpoints_after_retryable(1, 1)
-        .run(counting_condition, ())
+        .run(slow_counting_condition, ())
         .await
         .expect("runner");
     assert_eq!(result.output(), Some(&2));

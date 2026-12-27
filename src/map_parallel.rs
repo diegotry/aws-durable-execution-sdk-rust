@@ -31,7 +31,7 @@ use crate::BoxError;
 use crate::Serdes;
 use crate::checkpoint_coalescer::ScopeClose;
 use crate::child::CHECKPOINT_SIZE_LIMIT_BYTES;
-use crate::context::{DurableContext, SubmittedWrite, run_body};
+use crate::context::{DurableContext, run_body};
 use crate::engine::{CheckpointStatus, OperationId};
 use crate::error::{
     ChildContextError, ChildContextErrorKind, ChildFnError, OperationError, OperationErrorKind,
@@ -1344,34 +1344,6 @@ struct ItemRequest<IS> {
     /// forwarding `impl Serdes for Arc<S>` makes the handle itself a
     /// serdes).
     serdes: Arc<IS>,
-    /// The item's `START` write, queued at dispatch and still in flight.
-    /// The outcome write takes it and waits for it. `None` for a flat
-    /// item, and for an item whose record already existed. A mutex keeps
-    /// the request `Sync`, so the item future can hold a reference to it.
-    start: std::sync::Mutex<Option<SubmittedWrite>>,
-}
-
-impl<IS> ItemRequest<IS> {
-    /// Writes `updates`, the item's outcome `action`, queued behind the
-    /// item's retained `START` write (see
-    /// [`DurableContext::checkpoint_outcome_after_start`]).
-    async fn checkpoint_outcome(
-        &self,
-        action: OperationAction,
-        updates: Vec<OperationUpdate>,
-    ) -> Result<
-        Result<crate::client::CheckpointOutput, crate::client::ExecutionClientError>,
-        OperationError,
-    > {
-        let start = self
-            .start
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        self.ctx
-            .checkpoint_outcome_after_start(self.child_op_id.wire(), start, action, updates)
-            .await
-    }
 }
 
 /// What [`item_before`] decided: the item is already resolved from the
@@ -1601,10 +1573,7 @@ where
                         &wire,
                         req.ctx.preserves_children(1),
                     );
-                    if let Err(client_err) = req
-                        .checkpoint_outcome(OperationAction::Fail, vec![update])
-                        .await?
-                    {
+                    if let Err(client_err) = writer.checkpoint_updates(vec![update]).await {
                         return writer.checkpoint_failure_unrecoverable(client_err).await;
                     }
                     item_ended(
@@ -1655,10 +1624,7 @@ where
             // a `ReplayChildren` result.
             let result = update.payload().map(str::to_owned);
 
-            if let Err(err) = req
-                .checkpoint_outcome(OperationAction::Succeed, vec![update])
-                .await?
-            {
+            if let Err(err) = writer.checkpoint_updates(vec![update]).await {
                 return writer.checkpoint_failure_unrecoverable(err).await;
             }
             item_ended(
@@ -1722,10 +1688,7 @@ where
                 .build()
                 .expect("all required OperationUpdate fields set");
 
-            if let Err(client_err) = req
-                .checkpoint_outcome(OperationAction::Fail, vec![update])
-                .await?
-            {
+            if let Err(client_err) = writer.checkpoint_updates(vec![update]).await {
                 return writer.checkpoint_failure_unrecoverable(client_err).await;
             }
             item_ended(
@@ -2178,7 +2141,6 @@ where
                         item_name,
                     )),
                     serdes: Arc::clone(self.serdes),
-                    start: std::sync::Mutex::new(None),
                 };
                 let reconstruction_id = self
                     .dispatch
@@ -2244,13 +2206,13 @@ where
 
     // 1. The start step ran (see `batch_start`): admission, task
     // ownership, the `max_concurrency` check, the replay identity check,
-    // and the parent START with its start hook. The items do not wait for
-    // a queued START: the parent's outcome write is queued behind it and
-    // awaits it.
-    let (recorded, parent_start) = match started {
+    // and the parent START with its start hook. Nothing waits for a
+    // queued START: the parent's outcome write is queued behind it and
+    // succeeds only after the service accepts it.
+    let recorded = match started {
         StartStep::Refused => return std::future::pending().await,
-        StartStep::Recorded(view) => (Some(view), None),
-        StartStep::Queued(write) => (None, Some(write)),
+        StartStep::Recorded(view) => Some(view),
+        StartStep::Queued(_start) => None,
     };
     // A fresh `START` is a live start; a record resumes the batch.
     let resumed = recorded.is_some();
@@ -2510,7 +2472,6 @@ where
         parent_sub_type,
         &serialized_payload,
         &summary_json,
-        parent_start,
     )
     .await?;
 
@@ -2888,10 +2849,10 @@ where
             // As in JS, the START is queued, then `on_operation_start`
             // fires, then the START is released, and the body starts
             // without waiting for its response. The item's outcome write
-            // is queued behind it (see `ItemRequest::checkpoint_outcome`). A failed
-            // START ends the invocation there, rather than as an item
-            // failure, so a tolerant completion config cannot absorb a
-            // checkpoint failure.
+            // is queued behind it, and succeeds only after the service
+            // accepts it. A failed START ends the invocation, rather than
+            // as an item failure, so a tolerant completion config cannot
+            // absorb a checkpoint failure.
             let reserved = (nesting != NestingMode::Flat && !pc.has_record).then(|| {
                 ctx.reserve_checkpoint_updates(vec![build_child_update(
                     &branch_wire,
@@ -2917,7 +2878,10 @@ where
             if let Some(plugins) = ctx.plugins() {
                 crate::plugin::operation_started(plugins, &info);
             }
-            let start = reserved.map(crate::context::ReservedWrite::release);
+            // The item does not keep its `START` write: its outcome write
+            // is queued behind it and succeeds only after the service
+            // accepts `START`.
+            drop(reserved.map(crate::context::ReservedWrite::release));
 
             let req = ItemRequest {
                 ctx: batch_ctx.clone(),
@@ -2930,7 +2894,6 @@ where
                 nesting,
                 start_info: Arc::new(info),
                 serdes: Arc::clone(serdes),
-                start: std::sync::Mutex::new(start),
             };
             dispatch
                 .spawn_item(&mut join_set, req)
@@ -3506,7 +3469,6 @@ async fn checkpoint_batch_success_serialized(
     parent_sub_type: &str,
     serialized_payload: &str,
     summary_json: &str,
-    start: Option<SubmittedWrite>,
 ) -> Result<(), OperationError> {
     let mut builder = OperationUpdate::builder()
         .id(parent_wire.to_owned())
@@ -3557,12 +3519,10 @@ async fn checkpoint_batch_success_serialized(
     // The end hook reports the payload the update carries.
     let result = update.payload().map(str::to_owned);
 
-    // The outcome is queued behind the parent's START write, still in
-    // flight when this invocation queued it.
-    if let Err(err) = ctx
-        .checkpoint_outcome_after_start(parent_wire, start, OperationAction::Succeed, vec![update])
-        .await?
-    {
+    // The outcome is queued behind the parent's START write when that
+    // write is still in flight, and succeeds only after the service
+    // accepts it.
+    if let Err(err) = ctx.checkpoint_updates(vec![update]).await {
         return ctx.checkpoint_failure_unrecoverable(err).await;
     }
     if let Some(plugins) = ctx.plugins() {
@@ -5268,7 +5228,6 @@ mod tests {
             nesting,
             start_info: Arc::new(crate::plugin::OperationInfo::for_test("1-1")),
             serdes: Arc::new(crate::serdes::JsonSerdes),
-            start: std::sync::Mutex::new(None),
         }
     }
 
@@ -10376,7 +10335,6 @@ mod tests {
             MAP_SUB_TYPE,
             &oversized_payload,
             &oversized_decision,
-            None,
         )
         .await;
 

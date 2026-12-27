@@ -276,7 +276,8 @@ the `START` response, as JS does. Except for the outer context of
 `wait_for_callback`, which waits for the `START` response before it writes
 its outcome, they queue their outcome behind `START` without waiting for
 its response either, so their `START` and outcome can share a request, and
-the operation returns once both are acknowledged. When the `START` write
+the operation awaits only the outcome, which is acknowledged only after
+`START` is. A `wait_for_condition` check does the same. When the `START` write
 fails, the invocation ends without an outcome for the operation. An item
 or branch with `NestingMode::Flat`, a virtual child context and a virtual
 `with_retry` block write no record of
@@ -609,11 +610,12 @@ Pass the options to `durable::run_with_options` or `durable::wrap`.
 body on resume if the previous attempt started but recorded no outcome.
 The body starts without waiting for the `START` checkpoint, and the outcome
 is queued behind `START` without waiting for it either, as in the JavaScript
-SDK. The step returns once both are acknowledged. The two share a request
+SDK. The step awaits only the outcome, which is acknowledged only after
+`START` is. The two share a request
 only when `START` was not sent yet when the outcome is queued: when the body
 never yields, when `START` waits behind a request already in flight (as for
 map and parallel items), or while a nonzero `checkpoint_delay` holds it. A
-body with a yielding `.await` sends `START` on its own first. A request's
+body with a yielding `.await` otherwise sends `START` on its own first. A request's
 updates are applied atomically, writes are sent in order, and a failed write
 stops every later one, so if `START` fails, the outcome is not recorded and
 the invocation fails.
@@ -1651,10 +1653,14 @@ body does not run again, and a deserialize failure of a recorded value
 returns an error to the handler. An error marked with
 `serdes::RetryableSerdesError` is transient: the SDK ends the Lambda
 invocation, records nothing, and the service invokes the function again.
-After the SDK observes such a failure, it writes no operation update whose
-checkpoint admission is requested later, so an operation that would have
-finished in that invocation, such as another branch of a `parallel`, runs
-again in the next one.
+Once the SDK records such a failure, it accepts no further operation
+update, so an operation that would have finished in that invocation, such
+as another branch of a `parallel`, runs again in the next one. A default
+step whose serializer fails this way while its `START` checkpoint is in
+flight records the failure only once the `START` response arrives, so
+updates requested before then are still sent: an `AtMostOnce` step that
+starts in that time keeps a `STARTED` record, and the next invocation
+treats it as interrupted.
 The SDK finds the marker anywhere in the error's `source()` chain, and
 `FileSystemSerdes` marks the failures of its filesystem calls.
 

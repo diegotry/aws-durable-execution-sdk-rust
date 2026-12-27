@@ -2122,10 +2122,13 @@ impl LocalRunner {
     /// lets the first `skip` checkpoint calls through before rejecting
     /// the following `count` non-retryably.
     ///
-    /// Use it to reject a specific write: a step's live path writes START
-    /// first and its outcome second, so `fail_checkpoints_after(1, 1)`
-    /// rejects exactly the step's outcome write, while the `START` before
-    /// it persists.
+    /// Use it to reject a specific write. A step whose body never yields
+    /// sends its `START` and its outcome in one request, so
+    /// `fail_checkpoints_after(0, 1)` rejects both. To reject only the
+    /// outcome, give the step a body that yields, for example with
+    /// `tokio::time::sleep`. The step then sends `START` alone in the first
+    /// request, and `fail_checkpoints_after(1, 1)` rejects the outcome while
+    /// the service keeps the `START`.
     ///
     /// One checkpoint fault applies at a time: this call replaces the fault
     /// that an earlier `fail_next_checkpoints`, `fail_checkpoints_after` or

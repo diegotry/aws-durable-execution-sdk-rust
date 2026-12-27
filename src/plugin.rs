@@ -370,7 +370,9 @@ pub trait Plugin: Send + Sync {
     ///   `is_replay` `false` once their `START` is
     ///   queued, as JS does. The SDK sends that `START` only after the
     ///   hook returns, and the body or the first item runs without waiting
-    ///   for its response. The outcome write waits for it;
+    ///   for its response. The SDK sends the outcome without waiting for
+    ///   that response, except for the outer context of `wait_for_callback`,
+    ///   whose outcome write waits for it;
     /// - a combinator without a record first begins the start phase of
     ///   each of its `.future()` inputs, in input order. Then it fires
     ///   `on_operation_start` with status `Started` and `is_replay`
@@ -717,10 +719,11 @@ pub trait Plugin: Send + Sync {
     /// call `on_operation_start` synchronously, and only then release
     /// `START` to the checkpoint writer, without awaiting its response. So
     /// their `STARTED` change comes after their start hook, on every
-    /// runtime flavor. A default step and a child-backed operation other
-    /// than a combinator or the outer context of `wait_for_callback` also
-    /// queue their outcome behind `START` without awaiting it, so the two
-    /// can share a request. When they do, the first change
+    /// runtime flavor. A default step, `wait_for_condition` and a
+    /// child-backed operation other than a combinator or the outer context
+    /// of `wait_for_callback` also queue their outcome behind `START`
+    /// without awaiting it, so the two can share a request. When they do,
+    /// the first change
     /// that lists the operation shows its outcome status, such as
     /// `SUCCEEDED` or `PENDING`, and no `STARTED` change comes.
     ///

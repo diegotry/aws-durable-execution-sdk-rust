@@ -250,9 +250,10 @@ pub(crate) type PreLockGate =
 pub(crate) type SubmissionRecorder =
     Arc<dyn Fn(&[OperationUpdate], &Arc<std::sync::atomic::AtomicBool>) + Send + Sync>;
 
-/// The test hook that each child-backed outcome path calls with the
-/// operation's wire ID and the action it is about to write, just before it
-/// awaits the operation's retained `START` write.
+/// The test hook that a combinator's and the `wait_for_callback` outer
+/// context's outcome path call with the operation's wire ID and the action
+/// it is about to write, just before it awaits the operation's retained
+/// `START` write (see [`DurableContext::await_retained_start`]).
 #[cfg(test)]
 pub(crate) type SettlerEntryRecorder = Arc<dyn Fn(&str, OperationAction) + Send + Sync>;
 
@@ -1385,32 +1386,9 @@ impl DurableContext {
         }
     }
 
-    /// Writes `updates`, the outcome `action` of the child-backed
-    /// operation `wire_id`, whose retained `START` write `start` may still
-    /// be in flight, and returns the outcome write's result.
-    ///
-    /// The outcome is submitted before `START` is awaited, so when `START`
-    /// was not sent yet, both share a request, as in the JavaScript SDK.
-    /// The `CheckpointDurableExecution` API applies the updates of one
-    /// request atomically. Across requests, the SDK sends checkpoints in
-    /// order and a failed write stops every later one. So the outcome is
-    /// never recorded without `START`. A failed `START` still ends the
-    /// invocation (see [`Self::await_retained_start`]) before the outcome's
-    /// result is read.
-    pub(crate) async fn checkpoint_outcome_after_start(
-        &self,
-        wire_id: &str,
-        start: Option<SubmittedWrite>,
-        action: OperationAction,
-        updates: Vec<OperationUpdate>,
-    ) -> Result<Result<CheckpointOutput, ExecutionClientError>, OperationError> {
-        let outcome = self.submit_checkpoint_updates(updates);
-        self.await_retained_start(wire_id, start, action).await?;
-        Ok(outcome.await)
-    }
-
     /// Waits for `start`, the retained `START` write of the child-backed
-    /// operation `wire_id`, which carries the outcome `action`. A failed `START` ends the invocation, as
+    /// operation `wire_id`, before the operation writes its outcome
+    /// `action`. A failed `START` ends the invocation, as
     /// [`Self::checkpoint_failure_unrecoverable`] describes, and the
     /// outcome is never written. `None` means the operation's `START` was
     /// recorded before this cycle.
