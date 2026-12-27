@@ -3304,10 +3304,14 @@ impl DurableContext {
     ///
     /// A check whose outcome the service has not recorded when the
     /// invocation ends, at the function timeout, in a crash or when a
-    /// checkpoint write fails, runs again in the next invocation with the
-    /// initial state, not with the state the previous check returned: the
-    /// service clears the recorded state when it records the check's start.
-    /// The re-run check keeps the attempt number of the check it replaces.
+    /// checkpoint write fails, runs again in the next invocation. If the
+    /// service recorded the check's start, the re-run check gets the
+    /// initial state, because the service clears the recorded state when it
+    /// records the start. Otherwise it gets the same state the interrupted
+    /// check received, for example when a check that never yields sent its
+    /// start and outcome in one request that failed. The re-run check keeps
+    /// the attempt number of the check it replaces. So a check must give a
+    /// correct result when it starts again from the initial state.
     ///
     /// A check error fails the operation without a retry. It records the
     /// type of a [`TypedError`](crate::TypedError) in its source chain, or

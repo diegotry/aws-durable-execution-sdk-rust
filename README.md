@@ -876,11 +876,12 @@ that wait only when no other SDK work can make progress, and a check that
 becomes due while other work runs continues in the same invocation.
 A check whose outcome the service has not recorded when the invocation
 ends, at the function timeout, in a crash or when a checkpoint write
-fails, runs again in the next invocation with the initial state, not with
-the state the previous check returned: the service clears the recorded
-state when it records the check's start. The re-run check keeps the
-attempt number of the check it replaces. So a check must give a correct
-result when it starts again from the initial state.
+fails, runs again in the next invocation. If the service recorded the
+check's start, the re-run check gets the initial state, because the
+service clears the recorded state when it records the start. Otherwise
+it gets the same state the interrupted check received. The re-run check
+keeps the attempt number of the check it replaces. So a check must give
+a correct result when it starts again from the initial state.
 A wait strategy is required: call `.wait_strategy(...)` or
 `.wait_strategy_fn(...)` before the builder can become a future. Code that
 awaits the builder without one, or calls `.future()` or `.spawn()` on it,
